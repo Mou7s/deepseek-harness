@@ -5,7 +5,7 @@ import { createRequire, isBuiltin } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { getEnvironmentData, setEnvironmentData } from 'node:worker_threads'
-import type { ModuleLoaderV1, ModuleLoaderV2, ResolveResult } from '@deepseek-ai/cordis-plugin-loader'
+import { ModuleLoader, type ModuleLoaderV1, type ModuleLoaderV2, type ResolveResult } from '@deepseek-ai/cordis-plugin-loader'
 import { imports as resolvePackageImports, type Package as ResolvePackageManifest } from 'resolve.exports'
 import type { RuntimeResolutionEntry, RuntimeResolution } from '../profile.ts'
 
@@ -759,7 +759,28 @@ class ResolutionRouter {
   }
 }
 
+function bunInternalModules(): InternalModules {
+  const esm = ModuleLoader.fromInternal()
+  if (esm === undefined || esm.version !== 'v2') {
+    throw new Error('profile resolution: Bun module loader is unavailable')
+  }
+  const nativeResolveSync = esm.resolveSync.bind(esm)
+  const require = createRequire(import.meta.url)
+  const cjs = (require('node:module') as { Module: CommonJsModule }).Module
+  return {
+    esm,
+    esmDefaultResolve: (specifier, context) => nativeResolveSync(context.parentURL ?? '', { specifier, attributes: {} }),
+    esmConditions: ['bun', 'node', 'import', 'default'],
+    cjs,
+    cjsConditions: new Set(['bun', 'node', 'require', 'default']),
+    modern: true,
+  }
+}
+
 function internalModules(): InternalModules {
+  if (typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined') {
+    return bunInternalModules()
+  }
   const require = createRequire(import.meta.url)
   const addon = require('node-addon-require-builtin') as { requireBuiltin(moduleId: string): unknown }
   const esmModule = addon.requireBuiltin('internal/modules/esm/loader') as {

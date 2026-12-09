@@ -148,6 +148,7 @@ export class PackageManifests {
    * @param manifest - absolute path of the changed `package.json`.
    */
   invalidate(manifest: string): void {
+    if (typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined') return
     const native = this.installPackageHooks()
     const directory = dirname(manifest)
     this.directories.add(directory)

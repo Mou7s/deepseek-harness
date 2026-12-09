@@ -1,4 +1,6 @@
 import { createRequire, type LoadHookContext } from 'node:module'
+import path from 'node:path'
+import url from 'node:url'
 import type { Dict } from '@deepseek-ai/cosmokit'
 
 /** Node internal module format names handled by loader hooks. */
@@ -117,6 +119,70 @@ export namespace ModuleLoader {
     } catch {}
   }
 
+  interface BunGlobal {
+    resolveSync(specifier: string, parent: string): string
+  }
+
+  function getBunGlobal(): BunGlobal | undefined {
+    const candidate = (globalThis as { Bun?: Partial<BunGlobal> }).Bun
+    return typeof candidate?.resolveSync === 'function' ? candidate as BunGlobal : undefined
+  }
+
+  function inferBunModuleFormat(resolvedPath: string): ModuleFormat {
+    if (resolvedPath.startsWith('node:') || resolvedPath.startsWith('bun:')) return 'builtin'
+    if (resolvedPath.endsWith('.json')) return 'json'
+    if (resolvedPath.endsWith('.wasm')) return 'wasm'
+    if (resolvedPath.endsWith('.cjs')) return 'commonjs'
+    return 'module'
+  }
+
+  function toParentDir(parentURL: string | undefined): string {
+    if (!parentURL) return process.cwd()
+    const filePath = parentURL.startsWith('file:') ? url.fileURLToPath(parentURL) : parentURL
+    return path.dirname(filePath)
+  }
+
+  /**
+   * Create a ModuleLoaderV2-compatible shim backed by Bun's synchronous resolver and native `import()`.
+   * `loadCache` is intentionally omitted because Bun does not expose a Node V8 ESM load cache.
+   */
+  function createBunModuleLoader(bun: BunGlobal): ModuleLoaderV2 {
+    const loader = {
+      version: 'v2' as const,
+      loadCache: undefined as unknown as LoadCache,
+      resolveSync(parentURL: string, request: ModuleRequest): ResolveResult {
+        const specifier = request.specifier
+        if (specifier.startsWith('node:') || specifier.startsWith('bun:')) {
+          return { url: specifier, format: 'builtin' }
+        }
+        if (specifier.startsWith('file:')) {
+          const filePath = url.fileURLToPath(specifier)
+          return { url: specifier, format: inferBunModuleFormat(filePath) }
+        }
+        const resolved = bun.resolveSync(specifier, toParentDir(parentURL))
+        if (resolved.startsWith('node:') || resolved.startsWith('bun:')) {
+          return { url: resolved, format: 'builtin' }
+        }
+        return {
+          url: url.pathToFileURL(resolved).href,
+          format: inferBunModuleFormat(resolved),
+        }
+      },
+      async import(specifier: string, parentURL: string, importAttributes: ImportAttributes): Promise<any> {
+        const resolved = this.resolveSync(parentURL, { specifier, attributes: importAttributes })
+        return await import(/* @vite-ignore */ resolved.url)
+      },
+      async getOrCreateModuleJob(): Promise<ModuleJob> {
+        throw new Error('getOrCreateModuleJob is not supported under Bun')
+      },
+      register(): void {},
+      async load(): Promise<LoadResult> {
+        throw new Error('load is not supported under Bun')
+      },
+    }
+    return loader
+  }
+
   /**
    * Locate and classify the running Node internal module loader.
    *
@@ -130,6 +196,8 @@ export namespace ModuleLoader {
    */
   export function fromInternal(): ModuleLoader | undefined {
     if (_cachedLoader) return _cachedLoader
+    const bun = getBunGlobal()
+    if (bun) return _cachedLoader = createBunModuleLoader(bun)
     const [major] = process.versions.node.split('.').map(Number)
     if (major < 22) return
 
